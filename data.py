@@ -18,10 +18,11 @@ from scipy import io as spio
 from scipy import signal
 
 
-DATASETS = ("ravdess", "meld", "deap", "dreamer")
+DATASETS = ("ravdess", "ravdess-song", "meld", "deap", "dreamer")
 EEG_DATASETS = ("deap", "dreamer")
 RAV_LABELS = ("neutral", "calm", "happy", "sad", "angry", "fearful", "disgust", "surprised")
 RAV_NAME = re.compile(r"03-01-(0[1-8])-0[12]-0[12]-0[12]-(\d{2})\.wav", re.I)
+RAV_SONG_NAME = re.compile(r"03-02-(0[1-6])-0[12]-0[12]-0[12]-(\d{2})\.wav", re.I)
 DEAP_NAME = re.compile(r"s(0[1-9]|[12]\d|3[0-2])\.dat", re.I)
 MELD_FILES = {
     "train_sent_emo.csv": "train",
@@ -44,8 +45,23 @@ class Sample:
 
 def default_sources(dataset, root=Path("dataset")):
     folder = root / dataset
+    # These two local downloads use generic archive names. Inspect their
+    # member names before preferring them over a partial named download.
+    if dataset in EEG_DATASETS:
+        required = {"dreamer.mat"} if dataset == "dreamer" else {
+            f"s{subject:02d}.dat" for subject in range(1, 33)
+        }
+        for archive in sorted(root.glob("archive*.zip")):
+            try:
+                with zipfile.ZipFile(archive) as package:
+                    members = {Path(name).name.lower() for name in package.namelist()}
+            except (OSError, zipfile.BadZipFile):
+                continue
+            if required <= members:
+                return [archive]
     names = {
         "ravdess": ("ravdess", "audio_speech_actors", "actor_"),
+        "ravdess-song": ("ravdess-song", "audio_song_actors", "actor_"),
         "meld": ("meld", *MELD_FILES),
         "deap": ("deap", "data_preprocessed_python"),
         "dreamer": ("dreamer",),
@@ -59,8 +75,9 @@ def default_sources(dataset, root=Path("dataset")):
 
 
 def matches_dataset(name, dataset):
-    if dataset == "ravdess":
-        return RAV_NAME.fullmatch(name) is not None
+    if dataset in ("ravdess", "ravdess-song"):
+        pattern = RAV_SONG_NAME if dataset == "ravdess-song" else RAV_NAME
+        return pattern.fullmatch(name) is not None
     if dataset == "deap":
         return DEAP_NAME.fullmatch(name) is not None
     if dataset == "meld":
@@ -183,11 +200,11 @@ def audio_features(path, filters):
     return (np.add.reduceat(log_mel, starts, axis=0) / lengths).astype(np.float32)
 
 
-def load_ravdess(files):
+def load_ravdess(files, pattern=RAV_NAME):
     filters = mel_filterbank(16000, 512)
     samples = []
     for name, path in files.items():
-        emotion, actor = RAV_NAME.fullmatch(name).groups()
+        emotion, actor = pattern.fullmatch(name).groups()
         samples.append(Sample(name, RAV_LABELS[int(emotion) - 1], audio_features(path, filters), f"Actor_{actor}"))
     return samples
 
@@ -266,6 +283,8 @@ def load_dataset(dataset, sources, target):
             return load_meld(files), MELD_LABELS
         if dataset == "ravdess":
             return load_ravdess(files), RAV_LABELS
+        if dataset == "ravdess-song":
+            return load_ravdess(files, RAV_SONG_NAME), RAV_LABELS[:6]
         loader = load_deap if dataset == "deap" else load_dreamer
         return loader(files, target), ("low", "high")
 

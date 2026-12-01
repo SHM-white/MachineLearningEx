@@ -1,6 +1,6 @@
-# 情绪识别方法研究
+﻿# 情绪识别方法研究
 
-本课设比较线性 SVM、CNN、双向 LSTM 和 Transformer 在语音、文本、脑电情绪识别任务上的表现。四个数据集可独立运行。课程报告沿用 `课设模板.docx`，实验结果随数据到齐后补入。
+[课程报告](情绪识别方法研究报告.docx) 比较了线性 SVM、CNN、BiLSTM 和 Transformer 在 MELD 单句文本、RAVDESS 语音和歌唱、DEAP 和 DREAMER 脑电效价与唤醒度上的表现。[实验汇总](results/课设实验汇总.csv) 包含测试指标与逐次运行目录。DEAP 使用完整的 `dataset/archive(1).zip`，其中有 32 个受试者文件，DREAMER 使用 `dataset/archive.zip`。
 
 ## 安装
 
@@ -11,7 +11,9 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-下文的 `python` 指安装了上述依赖的解释器。可直接用 `.\.venv\Scripts\python.exe` 执行各命令。默认自动选择 CPU 或可用的 CUDA，也可用 `--device cpu` 固定使用 CPU。
+下文的 `python` 指安装了上述依赖的解释器。可直接用 `.\.venv\Scripts\python.exe` 执行各命令。神经网络默认按 CUDA、XPU、CPU 的顺序选择设备。Intel 显卡使用支持 XPU 的 PyTorch 构建，NVIDIA 显卡使用与驱动兼容的 CUDA 构建。可先按 [Intel XPU 安装说明](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) 或 [PyTorch 安装选择器](https://pytorch.org/get-started/locally/) 安装相应版本，再安装其余依赖。显式指定不可用的加速设备会提示错误。SVM 始终使用 CPU。
+
+只运行 `--models svm` 时可安装 NumPy、SciPy、scikit-learn 和 Matplotlib，SVM 固定使用 CPU。
 
 ## 放置数据
 
@@ -20,6 +22,7 @@ python -m venv .venv
 | 数据集 | 默认位置 | 所需文件 | 任务 |
 | --- | --- | --- | --- |
 | [RAVDESS](https://doi.org/10.5281/zenodo.1188976) | `dataset/ravdess/` | `Audio_Speech_Actors_01-24.zip`，或含 `03-01-…wav` 的演员目录 | 语音八分类，按演员分组 |
+| RAVDESS 歌唱 | `dataset/` | `Audio_Song_Actors_01-24.zip` | 歌唱六分类，按演员分组 |
 | [MELD](https://github.com/declare-lab/MELD/tree/master/data/MELD) | `dataset/meld/` | `train_sent_emo.csv`、`dev_sent_emo.csv`、`test_sent_emo.csv`，可以放在同一压缩包内 | 单句文本七分类，沿用官方三份划分 |
 | [DEAP](https://www.eecs.qmul.ac.uk/mmv/datasets/deap/) | `dataset/deap/` | 官方预处理 Python 版 `data_preprocessed_python.zip` 中的 `s01.dat` 至 `s32.dat` | EEG 效价或唤醒度二分类，按受试者分组 |
 | [DREAMER](https://doi.org/10.5281/zenodo.546113) | `dataset/dreamer/` | 原版 `DREAMER.mat`，可以放在压缩包内 | EEG 效价或唤醒度二分类，按受试者分组 |
@@ -30,11 +33,13 @@ python -m venv .venv
 
 ```powershell
 python main.py --dataset ravdess
-python main.py --dataset meld
-python main.py --dataset deap --target valence
-python main.py --dataset deap --target arousal
-python main.py --dataset dreamer --target valence
-python main.py --dataset dreamer --target arousal
+python main.py --dataset ravdess-song
+python main.py --dataset meld --models cnn lstm transformer --device xpu
+python main.py --dataset meld --models cnn lstm transformer --device cuda
+python main.py --dataset deap --data "dataset/archive(1).zip" --device xpu --target valence
+python main.py --dataset deap --data "dataset/archive(1).zip" --device xpu --target arousal
+python main.py --dataset dreamer --data dataset/archive.zip --target valence --device xpu
+python main.py --dataset dreamer --data dataset/archive.zip --target arousal --device xpu
 ```
 
 默认运行四种模型。可用下面的命令指定数据包、模型和随机种子：
@@ -53,6 +58,12 @@ python main.py --dataset ravdess --data "dataset\Audio_Speech_Actors_01-24.zip" 
 - `metrics.csv` 汇总测试集 Accuracy、Macro-F1、Weighted-F1、验证集最佳轮数和模型训练与推理用时。SVM 不使用验证集轮数。
 - 各模型的分类明细、预测清单和混淆矩阵分别保存在 JSON、CSV 和 PNG 中，深度模型另有训练历史 CSV。
 
+报告主表的四个模型通过 `python main.py --dataset meld --device cpu --seed 42` 复现。将 `meld` 替换为 `ravdess` 或 `ravdess-song` 可运行另外两项任务。加速验证使用 `--device xpu`，日志中的 `model_devices` 记录每个模型所用设备。
+ 
 报告中以测试集 Macro-F1 作为同一数据集、同一任务内的主要比较指标，并结合类别召回率和混淆矩阵解释差异。需分析稳定性时可用 `--seed 17`、`--seed 42`、`--seed 73` 分别运行，汇报三次均值和样本标准差。MELD 划分固定，重复主要反映深度模型训练随机性。其他数据集的重复同时反映分组划分和训练的影响。
 
 消融实验可用相同数据、模型、种子和超参数各跑一次，对照默认权重与 `--unweighted`。比较 Macro-F1 和少数类召回率，例如从 MELD 的 `fear` 与 `disgust` 开始。
+
+
+
+
