@@ -7,20 +7,30 @@ import torch
 from sklearn.metrics import f1_score
 from sklearn.preprocessing import StandardScaler
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_sequence
 from torch.utils.data import DataLoader
 
-from models import tokenize
+from models import EpochMetrics, seed_everything, tokenize
 
 
-def prepare_sequences(splits, classes, text):
+def text_max_seq_len(context_window: int, text_max_len: int | None = None) -> int:
+    """Return the MELD token limit for single turns or turns with dialogue context."""
+    if text_max_len is not None:
+        return text_max_len
+    return 160 if context_window > 0 else 80
+
+
+def prepare_sequences(splits, classes, text, context_window=0, text_max_len=None):
+    """Encode splits using training statistics, discarding the oldest text when context is enabled."""
     if text:
+        max_len = text_max_seq_len(context_window, text_max_len)
+        token_slice = slice(-max_len, None) if context_window > 0 else slice(max_len)
         counts = Counter(token for sample in splits["train"] for token in tokenize(sample.value))
         vocab = {token: index for index, (token, _) in enumerate(counts.most_common(19998), start=2)}
         input_size = len(vocab) + 2
 
         def encode(value):
-            tokens = [vocab.get(token, 1) for token in tokenize(value)[:80]]
+            tokens = [vocab.get(token, 1) for token in tokenize(value)[token_slice]]
             return torch.tensor(tokens or [1], dtype=torch.long)
     else:
         scaler = StandardScaler()
@@ -44,11 +54,31 @@ def collate(batch):
     return pad_sequence(values, batch_first=True), lengths, torch.tensor(targets, dtype=torch.long)
 
 
+def _pool_states(
+    states: torch.Tensor, padding: torch.Tensor, lengths: torch.Tensor, pooling: str
+) -> torch.Tensor:
+    """Reduce valid encoder timesteps to one vector per sample."""
+    if pooling == "last":
+        batch = torch.arange(states.size(0), device=states.device)
+        return states[batch, lengths - 1]
+    mask = padding.unsqueeze(-1)
+    mean = states.masked_fill(mask, 0).sum(dim=1) / lengths.unsqueeze(1)
+    if pooling == "mean_max":
+        maximum = states.masked_fill(mask, -torch.inf).max(dim=1).values
+        return torch.cat((mean, maximum), dim=1)
+    return mean
+
+
 class SequenceClassifier(nn.Module):
-    def __init__(self, model, text, input_size, n_classes):
+    """Encode text or numeric sequences and classify pooled valid timesteps."""
+
+    def __init__(self, model: str, text: bool, input_size: int, n_classes: int, pooling: str = "mean"):
         super().__init__()
+        if pooling not in ("mean", "last", "mean_max"):
+            raise ValueError(f"Unknown pooling mode: {pooling}")
         hidden = 64
         self.model = model
+        self.pooling = pooling
         self.project = nn.Embedding(input_size, hidden, padding_idx=0) if text else nn.Linear(input_size, hidden)
         if model == "cnn":
             self.encoder = nn.Conv1d(hidden, hidden, kernel_size=3, padding=1)
@@ -59,28 +89,34 @@ class SequenceClassifier(nn.Module):
             self.encoder = nn.TransformerEncoder(layer, num_layers=2, enable_nested_tensor=False)
             rates = 10000 ** (-torch.arange(0, hidden, 2, dtype=torch.float32) / hidden)
             self.register_buffer("position_rates", rates)
-        self.classifier = nn.Sequential(nn.Dropout(0.2), nn.Linear(hidden, n_classes))
+        pooled_size = hidden * 2 if pooling == "mean_max" else hidden
+        self.classifier = nn.Sequential(nn.Dropout(0.2), nn.Linear(pooled_size, n_classes))
 
     def forward(self, values, lengths):
-        x = self.project(values)
+        # Packing requires CPU lengths; reject empty sequences before masked max or mean.
+        lengths = lengths.cpu()
+        if lengths.shape != (values.size(0),) or ((lengths < 1) | (lengths > values.size(1))).any():
+            raise ValueError("Each sequence needs a length between 1 and the padded sequence width.")
         steps = torch.arange(values.size(1), device=values.device)
-        # pack_padded_sequence requires CPU lengths; the mask and pooling use device lengths.
         device_lengths = lengths.to(values.device)
         padding = steps.unsqueeze(0) >= device_lengths.unsqueeze(1)
-        x = x.masked_fill(padding.unsqueeze(-1), 0)
+        # Ignore even out-of-vocabulary token IDs in padding before embedding lookup.
+        if values.ndim == 2:
+            values = values.masked_fill(padding, 0)
+        x = self.project(values).masked_fill(padding.unsqueeze(-1), 0)
         if self.model == "cnn":
             states = self.encoder(x.transpose(1, 2)).transpose(1, 2).relu()
         elif self.model == "lstm":
             packed = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
-            _, (states, _) = self.encoder(packed)
-            return self.classifier(torch.cat((states[0], states[1]), dim=1))
+            packed_out, (final, _) = self.encoder(packed)
+            if self.pooling == "last":
+                return self.classifier(torch.cat((final[0], final[1]), dim=1))
+            states, _ = pad_packed_sequence(packed_out, batch_first=True, total_length=values.size(1))
         else:
             angles = steps[:, None] * self.position_rates
             position = torch.stack((angles.sin(), angles.cos()), dim=-1).flatten(1)
             states = self.encoder(x + position, src_key_padding_mask=padding)
-        pooled = states.masked_fill(padding.unsqueeze(-1), 0).sum(dim=1)
-        pooled = pooled / device_lengths.unsqueeze(1)
-        return self.classifier(pooled)
+        return self.classifier(_pool_states(states, padding, device_lengths, self.pooling))
 
 
 def predict(model, loader, device):
@@ -90,16 +126,18 @@ def predict(model, loader, device):
                                for values, lengths, _ in loader])
 
 
-def train_sequence(model_name, prepared, labels, classes, args, device):
+def train_sequence(model_name, prepared, labels, classes, args, device) -> tuple[np.ndarray, list[EpochMetrics], int]:
+    """Fit one seeded sequence model and return test predictions, history and trainable size."""
     sequences, input_size = prepared
-    torch.manual_seed(args.seed)
+    seed_everything(args.seed, torch)
     generator = torch.Generator().manual_seed(args.seed)
     loaders = {
         split: DataLoader(rows, batch_size=args.batch_size, shuffle=(split == "train"),
                           generator=generator if split == "train" else None, collate_fn=collate)
         for split, rows in sequences.items()
     }
-    model = SequenceClassifier(model_name, args.dataset == "meld", input_size, len(classes)).to(device)
+    model = SequenceClassifier(model_name, args.dataset == "meld", input_size, len(classes), args.pooling).to(device)
+    model_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     counts = np.bincount(labels["train"], minlength=len(classes))
     weights = np.ones(len(classes)) if args.unweighted else len(labels["train"]) / (len(classes) * counts)
@@ -107,7 +145,7 @@ def train_sequence(model_name, prepared, labels, classes, args, device):
     criterion = nn.CrossEntropyLoss(weight=weighted, reduction="sum")
     best_score = -1.0
     best_state = None
-    history = []
+    history: list[EpochMetrics] = []
     stale = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -120,6 +158,8 @@ def train_sequence(model_name, prepared, labels, classes, args, device):
             loss_sum = criterion(logits, targets)
             weight_sum = weighted[targets].sum()
             (loss_sum / weight_sum).backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
             total_loss += loss_sum.detach()
             total_weight += weight_sum
@@ -135,5 +175,6 @@ def train_sequence(model_name, prepared, labels, classes, args, device):
             stale += 1
             if stale >= args.patience:
                 break
-    model.load_state_dict(best_state)
-    return predict(model, loaders["test"], device), history
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return predict(model, loaders["test"], device), history, model_params

@@ -58,11 +58,20 @@ python main.py --dataset ravdess --data "dataset\Audio_Speech_Actors_01-24.zip" 
 - `metrics.csv` 汇总测试集 Accuracy、Macro-F1、Weighted-F1、验证集最佳轮数和模型训练与推理用时。SVM 不使用验证集轮数。
 - 各模型的分类明细、预测清单和混淆矩阵分别保存在 JSON、CSV 和 PNG 中，深度模型另有训练历史 CSV。
 
-报告主表的四个模型通过 `python main.py --dataset meld --device cpu --seed 42` 复现。将 `meld` 替换为 `ravdess` 或 `ravdess-song` 可运行另外两项任务。加速验证使用 `--device xpu`，日志中的 `model_devices` 记录每个模型所用设备。
+深度模型默认使用有效时间步的均值池化（`--pooling mean`），梯度范数上限为 1.0。`mean_max` 拼接均值和最大值。`last` 在 BiLSTM 上使用前向和后向最终隐状态，在 CNN 和 Transformer 上取最后一个有效时间步。复现报告主表的旧设置时分两次运行，保留各模型原来的池化方式：
+
+```powershell
+python main.py --dataset meld --models svm cnn transformer --device cpu --seed 42 --pooling mean --grad-clip 0
+python main.py --dataset meld --models lstm --device cpu --seed 42 --pooling last --grad-clip 0
+```
+
+MELD 的 `--context-window 2` 加入同一划分、同一对话中最近两轮的说话人和文本。开启上下文时序列模型保留末尾 160 个词元，优先舍弃最早的上下文；单句模式保留开头 80 个词元。DEAP 和 DREAMER 可用 `--eeg-baseline` 减去当前试次基线窗口的平均对数相对频带功率。SVM 默认使用 `C=1`，启用 `--svm-tune` 后以验证集 Macro-F1 从 0.01、0.1、1、10 中选择，得分并列时优先使用 1。
  
 报告中以测试集 Macro-F1 作为同一数据集、同一任务内的主要比较指标，并结合类别召回率和混淆矩阵解释差异。需分析稳定性时可用 `--seed 17`、`--seed 42`、`--seed 73` 分别运行，汇报三次均值和样本标准差。MELD 划分固定，重复主要反映深度模型训练随机性。其他数据集的重复同时反映分组划分和训练的影响。
 
 消融实验可用相同数据、模型、种子和超参数各跑一次，对照默认权重与 `--unweighted`。比较 Macro-F1 和少数类召回率，例如从 MELD 的 `fear` 与 `disgust` 开始。
+
+使用 `python summarize_results.py results/benchmark --csv summary.csv --json summary.json` 汇总选定目录的完整运行。每个运行目录按模型计一次，样本标准差使用 `n - 1` 作为分母，单次运行记为 0。归档副本也会计入，比较随机种子时可将汇总范围指向对应实验目录。
 
 
 

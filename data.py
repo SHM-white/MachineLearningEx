@@ -9,7 +9,7 @@ import shutil
 import tarfile
 import tempfile
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +41,7 @@ class Sample:
     value: str | np.ndarray
     group: str = ""
     split: str = ""
+    speaker: str = ""
 
 
 def default_sources(dataset, root=Path("dataset")):
@@ -135,7 +136,10 @@ def collect_files(sources, dataset, temporary):
     return selected
 
 
-def load_meld(files):
+def load_meld(files, context_window=0):
+    """Read official splits, optionally prefixing each turn with its dialogue history."""
+    if context_window < 0:
+        raise ValueError("context_window 必须非负。")
     if missing := MELD_FILES.keys() - files.keys():
         raise ValueError(f"MELD 缺少文件：{', '.join(sorted(missing))}")
     samples = []
@@ -148,8 +152,11 @@ def load_meld(files):
             text = raw.decode("cp1252", errors="replace")
         reader = csv.DictReader(io.StringIO(text, newline=""))
         required = {"Utterance", "Emotion", "Dialogue_ID", "Utterance_ID"}
+        if context_window:
+            required.add("Speaker")
         if not required.issubset(reader.fieldnames or []):
             raise ValueError(f"{name} 缺少列：{', '.join(sorted(required - set(reader.fieldnames or [])))}")
+        dialogues = defaultdict(list)
         for row in reader:
             utterance, label, dialogue, turn = ((row[column] or "").strip() for column in (
                 "Utterance", "Emotion", "Dialogue_ID", "Utterance_ID",
@@ -159,7 +166,19 @@ def load_meld(files):
             if label not in MELD_LABELS or not dialogue or not turn or key in keys:
                 raise ValueError(f"{name} 第 {reader.line_num} 行有无效标签、标识或重复记录。")
             keys.add(key)
-            samples.append(Sample(key, label, utterance, f"{split}:{dialogue}", split))
+            speaker = (row.get("Speaker") or "").strip()
+            sample = Sample(key, label, utterance, f"{split}:{dialogue}", split, speaker)
+            if context_window:
+                dialogues[dialogue].append((int(turn), sample))
+            else:
+                samples.append(sample)
+        for turns in dialogues.values():
+            history = deque(maxlen=min(context_window, len(turns)))
+            for _, sample in sorted(turns, key=lambda turn: turn[0]):
+                message = f"{sample.speaker}: {sample.value}"
+                sample.value = " [SEP] ".join((*history, f"[CUR] {message}"))
+                samples.append(sample)
+                history.append(f"[CTX] {message}")
     return samples
 
 
@@ -238,14 +257,18 @@ def eeg_features(channels):
     return np.log(np.maximum(relative, 1e-8)).reshape(len(windows), -1).astype(np.float32)
 
 
-def eeg_sample(subject, trial, score, threshold, channels):
+def eeg_sample(subject, trial, score, threshold, channels, baseline_channels=None):
+    """Build trial features, optionally subtracting its mean baseline log band powers."""
     if not math.isfinite(score):
         raise ValueError(f"{subject} 的第 {trial} 个试次缺少评分。")
     label = "high" if score > threshold else "low"
-    return Sample(f"{subject}:{trial:02}", label, eeg_features(channels), subject)
+    features = eeg_features(channels)
+    if baseline_channels is not None:
+        features -= eeg_features(baseline_channels).mean(axis=0, keepdims=True)
+    return Sample(f"{subject}:{trial:02}", label, features, subject)
 
 
-def load_deap(files, target):
+def load_deap(files, target, eeg_baseline=False):
     samples = []
     for name, path in sorted(files.items()):
         with path.open("rb") as handle:
@@ -255,44 +278,63 @@ def load_deap(files, target):
             raise ValueError(f"{name} 需要官方预处理 Python 数据，形状应为 (40, 40, 8064) 和 (40, 4)。")
         axis = ("valence", "arousal").index(target)
         for index, wave in enumerate(data):
-            samples.append(eeg_sample(path.stem.lower(), index + 1, float(labels[index, axis]), 5, wave[:32, 384:]))
+            baseline = wave[:32, :384] if eeg_baseline else None
+            samples.append(eeg_sample(path.stem.lower(), index + 1, float(labels[index, axis]),
+                                      5, wave[:32, 384:], baseline))
     return samples
 
 
-def load_dreamer(files, target):
+def _dreamer_channels(wave, subject, trial):
+    """Convert one DREAMER stimulus or baseline recording to channel-first EEG."""
+    wave = np.asarray(wave)
+    if wave.ndim != 2 or wave.shape[1] != 14:
+        raise ValueError(f"DREAMER {subject} 试次 {trial} 需要 14 列 EEG 通道。")
+    return wave.T
+
+
+def load_dreamer(files, target, eeg_baseline=False):
     record = spio.loadmat(files["dreamer.mat"], simplify_cells=True)["DREAMER"]
     samples = []
     for person, entry in enumerate(record["Data"], 1):
         subject = f"s{person:02}"
         scores = np.asarray(entry[f"Score{target.title()}"]).ravel()
         trials = entry["EEG"]["stimuli"]
+        baselines = entry["EEG"]["baseline"] if eeg_baseline else None
         if len(trials) != len(scores):
             raise ValueError(f"DREAMER {subject} 的试次数和评分数不一致。")
+        if eeg_baseline and len(baselines) != len(trials):
+            raise ValueError(f"DREAMER {subject} 的试次数和基线数不一致。")
         for index, (wave, score) in enumerate(zip(trials, scores), 1):
-            wave = np.asarray(wave)
-            if wave.ndim != 2 or wave.shape[1] != 14:
-                raise ValueError(f"DREAMER {subject} 试次 {index} 需要 14 列 EEG 通道。")
-            samples.append(eeg_sample(subject, index, float(score), 3, wave.T))
+            baseline = _dreamer_channels(baselines[index - 1], subject, index) if eeg_baseline else None
+            samples.append(eeg_sample(subject, index, float(score), 3,
+                                      _dreamer_channels(wave, subject, index), baseline))
     return samples
 
 
-def load_dataset(dataset, sources, target):
+def load_dataset(dataset, sources, target, *, context_window=0, eeg_baseline=False):
     with tempfile.TemporaryDirectory(prefix="emotion-data-") as temporary:
         files = collect_files(sources, dataset, temporary)
         if dataset == "meld":
-            return load_meld(files), MELD_LABELS
+            return load_meld(files, context_window), MELD_LABELS
         if dataset == "ravdess":
             return load_ravdess(files), RAV_LABELS
         if dataset == "ravdess-song":
             return load_ravdess(files, RAV_SONG_NAME), RAV_LABELS[:6]
         loader = load_deap if dataset == "deap" else load_dreamer
-        return loader(files, target), ("low", "high")
+        return loader(files, target, eeg_baseline), ("low", "high")
 
 
 def split_samples(samples, classes, seed):
     required = set(classes)
-    if samples and samples[0].split:
-        splits = {name: [sample for sample in samples if sample.split == name] for name in GROUPED_SPLITS}
+    if any(sample.split for sample in samples):
+        splits = {name: [] for name in GROUPED_SPLITS}
+        assignment = {}
+        for sample in samples:
+            if sample.split not in splits:
+                raise ValueError(f"{sample.key} 的预设划分无效：{sample.split!r}。")
+            if assignment.setdefault(sample.group, sample.split) != sample.split:
+                raise ValueError(f"分组 {sample.group!r} 出现在多个预设子集中。")
+            splits[sample.split].append(sample)
     else:
         groups = sorted({sample.group for sample in samples})
         held_out = max(1, int(len(groups) * 0.15 + 0.5))
