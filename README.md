@@ -1,4 +1,4 @@
-﻿# 情绪识别方法研究
+# 情绪识别方法研究
 
 [课程报告](情绪识别方法研究报告.docx) 比较了线性 SVM、CNN、BiLSTM 和 Transformer 在 MELD 单句文本、RAVDESS 语音和歌唱、DEAP 和 DREAMER 脑电效价与唤醒度上的表现。[实验汇总](results/课设实验汇总.csv) 包含测试指标与逐次运行目录。DEAP 使用完整的 `dataset/archive(1).zip`，其中有 32 个受试者文件，DREAMER 使用 `dataset/archive.zip`。
 
@@ -67,11 +67,11 @@ python main.py --dataset meld --models lstm --device cpu --seed 42 --pooling las
 
 MELD 的 `--context-window 2` 加入同一划分、同一对话中最近两轮的说话人和文本。开启上下文时序列模型保留末尾 160 个词元，优先舍弃最早的上下文；单句模式保留开头 80 个词元。DEAP 和 DREAMER 可用 `--eeg-baseline` 减去当前试次基线窗口的平均对数相对频带功率。SVM 默认使用 `C=1`，启用 `--svm-tune` 后以验证集 Macro-F1 从 0.01、0.1、1、10 中选择，得分并列时优先使用 1。
  
-报告中以测试集 Macro-F1 作为同一数据集、同一任务内的主要比较指标，并结合类别召回率和混淆矩阵解释差异。需分析稳定性时可用 `--seed 17`、`--seed 42`、`--seed 73` 分别运行，汇报三次均值和样本标准差。MELD 划分固定，重复主要反映深度模型训练随机性。其他数据集的重复同时反映分组划分和训练的影响。
+报告中以测试集 Macro-F1 作为同一数据集、同一任务内的主要比较指标，并结合类别召回率和混淆矩阵解释差异。主基准实验在 `results/benchmark/` 下对 MELD 运行 3 个随机种子（17、42、73），其余 6 项任务运行 5 个随机种子（17、42、73、101、202），汇报均值和样本标准差（分母为 `n - 1`）。
 
-消融实验可用相同数据、模型、种子和超参数各跑一次，对照默认权重与 `--unweighted`。比较 Macro-F1 和少数类召回率，例如从 MELD 的 `fear` 与 `disgust` 开始。
+消融实验结果保存在 `results/ablations/`，涵盖五项受控对照：默认类别加权与 `--unweighted`、RAVDESS 上 `--pooling last --grad-clip 0` 与默认 `--pooling mean --grad-clip 1.0`、MELD `--context-window 2`、DEAP/DREAMER `--eeg-baseline` 以及 `--svm-tune`；CPU 与 Intel Arc B580 XPU 计时对照保存在 `results/timing/`。
 
-使用 `python summarize_results.py results/benchmark --csv summary.csv --json summary.json` 汇总选定目录的完整运行。每个运行目录按模型计一次，样本标准差使用 `n - 1` 作为分母，单次运行记为 0。归档副本也会计入，比较随机种子时可将汇总范围指向对应实验目录。
+运行 `results/.report-work/make_figures.py` 可汇总全部实验生成 `results/课设实验汇总.csv` 与 `results/报告图/` 下的 6 张科研图表，运行 `results/.report-work/build.py` 与 `results/.report-work/render.ps1` 可更新目录并重新生成 [课程报告](情绪识别方法研究报告.docx)。
 
 
 
